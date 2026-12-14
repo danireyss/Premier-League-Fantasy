@@ -83,7 +83,78 @@ def _availability() -> pl.Expr:
     )
 
 
-def team_ratings(players: pl.DataFrame, played: pl.DataFrame) -> pl.DataFrame:
+def _match_ratings(before_gw: int) -> pl.DataFrame:
+    """Club ratings from settled per-match team totals before `before_gw`.
+
+    See config.CLUB_RATINGS_FROM_MATCHES. Same columns as `team_ratings`.
+    xg_pm / xgc_pm stay the plain season-to-date averages, because they are
+    the base the per-player rates are measured against (attack_multiplier);
+    only attack and defence carry the recency weighting and the goals blend.
+    Empty when there is no usable history.
+    """
+    from . import config
+
+    h = _history_before(before_gw)
+    if h.is_empty():
+        return pl.DataFrame()
+    side = (
+        h.group_by(["fixture_id", "was_home"])
+        .agg(
+            pl.col("gw").first(),
+            pl.col("kickoff_time").min(),
+            pl.col("opponent_team").first().cast(pl.Int64).alias("opp_id"),
+            pl.col("expected_goals").cast(pl.Float64).fill_null(0.0).sum().alias("xg"),
+            pl.col("team_score").first().cast(pl.Float64).alias("goals"),
+        )
+    )
+    # A side's own club is the other side's opponent.
+    other = side.select(
+        "fixture_id",
+        (~pl.col("was_home")).alias("was_home"),
+        pl.col("opp_id").alias("team_id"),
+        pl.col("xg").alias("xga"),
+        pl.col("goals").alias("ga"),
+    )
+    m = side.join(other, on=["fixture_id", "was_home"], how="inner").drop_nulls(
+        ["team_id", "goals", "ga"]
+    )
+    if m.is_empty():
+        return pl.DataFrame()
+    w_goal = config.CLUB_GOALS_WEIGHT
+    half = config.CLUB_HALF_LIFE
+    m = (
+        m.sort("kickoff_time", descending=True)
+        .with_columns(pl.int_range(pl.len()).over("team_id").alias("age"))
+        .with_columns(
+            (0.5 ** (pl.col("age") / half) if half else pl.lit(1.0)).alias("w"),
+            ((1 - w_goal) * pl.col("xg") + w_goal * pl.col("goals")).alias("f"),
+            ((1 - w_goal) * pl.col("xga") + w_goal * pl.col("ga")).alias("a"),
+        )
+    )
+    r = m.group_by("team_id").agg(
+        ((pl.col("w") * pl.col("f")).sum() / pl.col("w").sum()).alias("f"),
+        ((pl.col("w") * pl.col("a")).sum() / pl.col("w").sum()).alias("a"),
+        pl.col("w").sum().alias("n_w"),
+        pl.len().cast(pl.Int64).alias("matches"),
+        pl.col("xg").sum().alias("team_xg"),
+        pl.col("xga").sum().alias("team_xgc"),
+    )
+    league = float(m["f"].mean() or 1.0)
+    k = pl.col("n_w") / (pl.col("n_w") + config.PRIOR_MATCHES)
+    return r.with_columns(
+        (pl.col("team_id").cast(pl.Int32)),
+        (pl.col("team_xg") / pl.col("matches")).alias("xg_pm"),
+        (pl.col("team_xgc") / pl.col("matches")).alias("xgc_pm"),
+        pl.lit(league).alias("league_xg"),
+        pl.lit(league).alias("league_xgc"),
+        (1.0 + k * (pl.col("f") / league - 1.0)).alias("attack"),
+        (1.0 + k * (pl.col("a") / league - 1.0)).alias("defence"),
+    ).drop("f", "a", "n_w")
+
+
+def team_ratings(
+    players: pl.DataFrame, played: pl.DataFrame, before_gw: int | None = None
+) -> pl.DataFrame:
     """Attack and defence strength per club, relative to the league average.
 
     Both sides come from player totals rather than from FPL's own team strength
@@ -104,6 +175,15 @@ def team_ratings(players: pl.DataFrame, played: pl.DataFrame) -> pl.DataFrame:
     `played` is team_id -> matches, which has to come from the fixture list;
     minutes are no use for it, since a club with a sending-off has fewer.
     """
+    from . import config
+
+    if before_gw is not None and config.CLUB_RATINGS_FROM_MATCHES:
+        by_match = _match_ratings(before_gw)
+        # Every club in the season needs a rating; fall back if any is missing.
+        clubs = set(players["team_id"].drop_nulls().cast(pl.Int32).to_list()) if not players.is_empty() else set()
+        if not by_match.is_empty() and clubs <= set(by_match["team_id"].to_list()):
+            return by_match
+
     if players.is_empty() or played.is_empty():
         return pl.DataFrame()
 
@@ -222,7 +302,83 @@ def fixture_goals(schedule: pl.DataFrame, ratings: pl.DataFrame) -> pl.DataFrame
     )
 
 
-def minutes_model(players: pl.DataFrame, played: pl.DataFrame) -> pl.DataFrame:
+def _history_before(before_gw: int) -> pl.DataFrame:
+    try:
+        from . import history
+
+        h = history.matches()
+    except Exception:
+        return pl.DataFrame()
+    return h.filter(pl.col("gw") < before_gw) if not h.is_empty() else h
+
+
+def recent_minutes(players: pl.DataFrame, hist: pl.DataFrame) -> pl.DataFrame:
+    """fpl_id -> recency-weighted minutes and start rate per club match.
+
+    Over the matches of the player's current club (`players.team_id`) in
+    `hist`, newest first, weighted 0.5 ** (k / MINUTES_HALF_LIFE); a club
+    match he did not play in counts as 0 minutes, 0 starts. A player who
+    moved clubs only counts his new club's matches from his first appearance
+    for it, so the months before he arrived are not read as benched. A player
+    with no appearance in `hist` is left out (the caller keeps his season
+    figures).
+
+    Columns: fpl_id, rec_mins, rec_start, rec_n (club matches counted).
+    """
+    from . import config
+
+    schema = {"fpl_id": pl.Int32, "rec_mins": pl.Float64, "rec_start": pl.Float64,
+              "rec_n": pl.UInt32}
+    if hist.is_empty() or players.is_empty():
+        return pl.DataFrame(schema=schema)
+    h = hist.select(
+        pl.col("fpl_id").cast(pl.Int32), pl.col("team_id").cast(pl.Int32), "fixture_id",
+        "kickoff_time", pl.col("minutes").fill_null(0).cast(pl.Float64),
+        pl.col("starts").fill_null(0).cast(pl.Float64),
+    )
+    club_matches = (
+        h.group_by(["team_id", "fixture_id"]).agg(pl.col("kickoff_time").min())
+        .with_columns(
+            pl.col("kickoff_time").rank("ordinal", descending=True).over("team_id")
+            .sub(1).alias("k")
+        )
+    )
+    cur = players.select(pl.col("fpl_id").cast(pl.Int32), pl.col("team_id").cast(pl.Int32)).unique("fpl_id")
+    seen = h.join(cur, on="fpl_id", how="inner", suffix="_cur")
+    # The first time he turned out for his current club; only a transfer has
+    # an earlier appearance elsewhere, and only then is the start cut off.
+    first = seen.group_by("fpl_id").agg(
+        pl.col("kickoff_time").filter(pl.col("team_id") == pl.col("team_id_cur")).min().alias("_first"),
+        (pl.col("team_id") != pl.col("team_id_cur")).any().alias("_moved"),
+    ).filter(pl.col("_first").is_not_null())
+    half = float(config.MINUTES_HALF_LIFE)
+    return (
+        cur.join(first, on="fpl_id", how="inner")
+        .join(club_matches, on="team_id", how="inner")
+        .filter(~pl.col("_moved") | (pl.col("kickoff_time") >= pl.col("_first")))
+        .join(h.select("fpl_id", "fixture_id", "minutes", "starts"),
+              on=["fpl_id", "fixture_id"], how="left")
+        .with_columns(
+            pl.col("minutes").fill_null(0.0).clip(0.0, 90.0),
+            pl.col("starts").fill_null(0.0).clip(0.0, 1.0),
+            (0.5 ** (pl.col("k").cast(pl.Float64) / half)).alias("_w"),
+        )
+        .group_by("fpl_id")
+        .agg(
+            ((pl.col("_w") * pl.col("minutes")).sum() / pl.col("_w").sum()).alias("rec_mins"),
+            ((pl.col("_w") * pl.col("starts")).sum() / pl.col("_w").sum()).alias("rec_start"),
+            pl.len().cast(pl.UInt32).alias("rec_n"),
+        )
+        .cast(schema)
+    )
+
+
+def minutes_model(
+    players: pl.DataFrame,
+    played: pl.DataFrame,
+    before_gw: int | None = None,
+    hist: pl.DataFrame | None = None,
+) -> pl.DataFrame:
     """Expected minutes, and the two probabilities appearance points turn on.
 
     FPL pays one point for appearing and a second for reaching 60 minutes, so
@@ -232,7 +388,16 @@ def minutes_model(players: pl.DataFrame, played: pl.DataFrame) -> pl.DataFrame:
     Everything is per *club match*, not per appearance: a player who has missed
     half his side's games should read as half-time-ish, and dividing by his own
     appearances would hide exactly that.
+
+    Recency. Given `before_gw` (or `hist`, per-match rows already cut off), the
+    minutes and start rate are the recency-weighted ones from `recent_minutes`
+    blended with the season average by MINUTES_RECENCY_WEIGHT, so a role change
+    shows within a match or two instead of over a season. Without either, or
+    for a player with no match rows, it is the season average as before.
+    Columns added: mins_season, start_season (the plain averages), rec_n.
     """
+    from . import config
+
     joined = players.join(played, on="team_id", how="left").with_columns(
         pl.col("matches").fill_null(0)
     )
@@ -245,6 +410,31 @@ def minutes_model(players: pl.DataFrame, played: pl.DataFrame) -> pl.DataFrame:
         .otherwise(0.0)
         .clip(0.0, 1.0)
     )
+    joined = joined.with_columns(
+        per_match.clip(0.0, 90.0).alias("mins_season"),
+        start_rate.alias("start_season"),
+    )
+    if hist is None and before_gw is not None:
+        hist = _history_before(int(before_gw))
+    lam = float(config.MINUTES_RECENCY_WEIGHT)
+    if hist is not None and not hist.is_empty() and lam > 0:
+        rec = recent_minutes(players, hist)
+        joined = joined.drop([c for c in ("rec_mins", "rec_start", "rec_n") if c in joined.columns])
+        rec = rec.with_columns(pl.col("fpl_id").cast(joined.schema["fpl_id"]))
+        joined = joined.join(rec, on="fpl_id", how="left")
+        have = pl.col("rec_n").is_not_null()
+        per_match = pl.when(have).then(
+            lam * pl.col("rec_mins") + (1 - lam) * pl.col("mins_season")
+        ).otherwise(pl.col("mins_season"))
+        start_rate = pl.when(have).then(
+            lam * pl.col("rec_start") + (1 - lam) * pl.col("start_season")
+        ).otherwise(pl.col("start_season")).clip(0.0, 1.0)
+        joined = joined.with_columns(per_match.alias("_pm"), start_rate.alias("_sr")).drop(
+            "rec_mins", "rec_start")
+        per_match, start_rate = pl.col("_pm"), pl.col("_sr")
+    else:
+        joined = joined.with_columns(pl.lit(None, pl.UInt32).alias("rec_n"))
+        per_match, start_rate = pl.col("mins_season"), pl.col("start_season")
 
     return joined.with_columns(
         _availability().alias("availability"),
@@ -261,7 +451,7 @@ def minutes_model(players: pl.DataFrame, played: pl.DataFrame) -> pl.DataFrame:
             pl.col("p60"),
             pl.col("availability") * (pl.col("mins_per_match") / BENCH_CERTAIN).clip(0.0, 1.0),
         ).alias("p_play")
-    )
+    ).drop([c for c in ("_pm", "_sr") if c in joined.columns])
 
 
 def _per_90(column: str) -> pl.Expr:
@@ -283,7 +473,7 @@ def expected_points(
     player two rows that sum to his gameweek total, and a blank gives him none,
     both without a special case anywhere.
     """
-    ratings = team_ratings(players, played)
+    ratings = team_ratings(players, played, before_gw=int(schedule["gw"].min()))
     if ratings.is_empty():
         return pl.DataFrame()
 
@@ -291,7 +481,7 @@ def expected_points(
     if fixtures.is_empty():
         return pl.DataFrame()
 
-    mins = minutes_model(players, played)
+    mins = minutes_model(players, played, before_gw=int(schedule["gw"].min()))
     df = mins.join(
         fixtures.drop("xg_pm", "xgc_pm", "attack", "defence"), on="team_id", how="inner"
     )

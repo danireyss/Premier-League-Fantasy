@@ -14,6 +14,13 @@ dependencies = [
 [project.scripts]
 flive-ingest = "flive.ingest:main"
 flive-compact = "flive.store:compact_cli"
+flive-backfill = "flive.history:main"
+flive-backtest = "flive.backtest:main"
+flive-mister-import = "flive.mister:main"
+flive-mister-values = "flive.mister:values_main"
+flive-rivals-import = "flive.rivals:main"
+flive-rivals-anchor = "flive.rivals:anchor_main"
+flive-team-news = "flive.team_news:main"
 
 [build-system]
 requires = ["hatchling"]

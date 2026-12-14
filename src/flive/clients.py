@@ -69,6 +69,14 @@ class FPL:
         """
         return await self._get("/fixtures/")
 
+    async def element_summary(self, fpl_id: int) -> dict:
+        """One player's season so far: `history` holds a row per fixture.
+
+        One request per player, so callers walking the whole game must go
+        sequentially and pause between calls (see history.backfill).
+        """
+        return await self._get(f"/element-summary/{fpl_id}/")
+
     async def event_status(self) -> dict:
         """Tells you whether bonus points have settled."""
         return await self._get("/event-status/")

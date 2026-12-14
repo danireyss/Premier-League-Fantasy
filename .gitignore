@@ -14,3 +14,7 @@ __pycache__/
 
 # Archives
 *.zip
+
+# Personal league notes (league details, balances): never published.
+# Other personal files live under data/, which is ignored above.
+CLAUDE.md

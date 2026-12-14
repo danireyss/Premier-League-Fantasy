@@ -1,0 +1,32 @@
+# BeManager Lab theme. Light and dark both defined, so the viewer's settings
+# menu (and their OS preference) can switch between them. The colours here are
+# the same ones the charts draw with — see ink()/surface() and the palettes in
+# ui/common.py — so a chart sits on the page instead of on a box of its own.
+
+[theme]
+font = "sans-serif"
+headingFontWeights = [700, 600, 600, 600, 600, 600]
+baseRadius = "medium"
+showSidebarBorder = true
+
+[theme.light]
+primaryColor = "#2a78d6"
+backgroundColor = "#fcfcfb"
+secondaryBackgroundColor = "#f0efec"
+textColor = "#1f1e1c"
+linkColor = "#2a78d6"
+borderColor = "#e2e1dc"
+
+[theme.light.sidebar]
+backgroundColor = "#f5f4f1"
+
+[theme.dark]
+primaryColor = "#3987e5"
+backgroundColor = "#1a1a19"
+secondaryBackgroundColor = "#262624"
+textColor = "#ecebe4"
+linkColor = "#3987e5"
+borderColor = "#383835"
+
+[theme.dark.sidebar]
+backgroundColor = "#141413"

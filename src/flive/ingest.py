@@ -14,7 +14,7 @@ import asyncio
 import logging
 import signal
 
-from . import parse, store
+from . import history, parse, store
 from .clients import FPL
 from .config import FLUSH_EVERY, IDLE_INTERVAL, LIVE_INTERVAL, SLOW_INTERVAL
 
@@ -116,7 +116,27 @@ async def slow_loop(fpl: FPL) -> None:
             )
         except Exception:
             log.exception("bootstrap failed")
+        else:
+            await _refresh_history(fpl, bootstrap)
         await _sleep_or_stop(SLOW_INTERVAL)
+
+
+async def _refresh_history(fpl: FPL, bootstrap: dict) -> None:
+    """Pull per-match history for the latest settled gameweek, once.
+
+    A gameweek counts as settled when FPL marks it finished and data-checked,
+    after which its numbers no longer move. Whether it is already stored is read
+    off player_matches itself, so a restart does not refetch it. Non-fatal: the
+    history table only feeds the backtest, never the live views.
+    """
+    try:
+        gw = history.finished_gw(bootstrap)
+        if gw is None or gw in history.stored_gws():
+            return
+        n = await history.refresh(gw, fpl)
+        log.info("history: gw%d, %d match rows", gw, n)
+    except Exception:
+        log.exception("history refresh failed")
 
 
 def _refresh_meta(bootstrap: dict) -> None:

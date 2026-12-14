@@ -220,6 +220,102 @@ SCHEMAS: dict[str, dict[str, pl.DataType]] = {
         "web_name": pl.Utf8,
         "rating": pl.Float64,  # the Sofascore rating, where it is known
         "points": pl.Int32,    # what the league actually paid
+        # The rating range a points-only return implies: points minus the goal
+        # and assist bonuses lands in exactly one band of the table, which
+        # pins the rating to that band's [lo, hi). An exact rating sets both
+        # to itself, so every row can be scored on the same footing.
+        "rating_lo": pl.Float64,
+        "rating_hi": pl.Float64,
+    },
+    # One row per player per fixture played this season, from FPL's
+    # element-summary history. The live snapshots above only reach back to
+    # when the daemon started; this is the whole season, and it is what the
+    # backtest rebuilds a past gameweek's view from. Append-only like the rest:
+    # a re-run writes duplicates, so readers keep the latest captured_at per
+    # (fpl_id, fixture_id).
+    "player_matches": {
+        "captured_at": TS,
+        "gw": pl.Int32,
+        "fixture_id": pl.Int32,
+        "fpl_id": pl.Int32,
+        "team_id": pl.Int32,
+        "opponent_team": pl.Int32,
+        "was_home": pl.Boolean,
+        "kickoff_time": TS,
+        "team_score": pl.Int32,
+        "opp_score": pl.Int32,
+        "minutes": pl.Int32,
+        "starts": pl.Int32,
+        "total_points": pl.Int32,
+        "goals_scored": pl.Int32,
+        "assists": pl.Int32,
+        "bps": pl.Int32,
+        "influence": pl.Float64,
+        "creativity": pl.Float64,
+        "threat": pl.Float64,
+        "ict_index": pl.Float64,
+        "expected_goals": pl.Float64,
+        "expected_assists": pl.Float64,
+        "expected_goals_conceded": pl.Float64,
+        "defensive_contribution": pl.Int32,
+        "tackles": pl.Int32,
+        "recoveries": pl.Int32,
+        "clearances_blocks_interceptions": pl.Int32,
+        "saves": pl.Int32,
+        "clean_sheets": pl.Int32,
+        "goals_conceded": pl.Int32,
+        "yellow_cards": pl.Int32,
+        "red_cards": pl.Int32,
+        "own_goals": pl.Int32,
+        "penalties_missed": pl.Int32,
+        "penalties_saved": pl.Int32,
+    },
+    # Each player's Mister market value, release clause and owner, as the
+    # league's Search list shows them. Append-only snapshots: each import is
+    # one capture, so the value movement between captures is the price trend.
+    "mister_values": {
+        "captured_at": TS,
+        "fpl_id": pl.Int32,
+        "mister_id": pl.Int32,
+        "slug": pl.Utf8,
+        "position": pl.Utf8,
+        "value": pl.Int64,      # euros
+        "trend": pl.Int8,       # Mister's arrow: 1 up, -1 down, 0 flat
+        "owner": pl.Utf8,       # manager in the league, or null when unowned
+        "clause": pl.Int64,     # release clause in euros, when owned
+    },
+    # Sofascore's own per-match stat line and rating, as the user's Mister
+    # league shows them, mapped onto FPL ids by `mister.py`. This is the feed
+    # the rating is actually computed from — passes, duels, dribbles, errors —
+    # which FPL does not carry. Stat columns are `ss_<sofascore key>`.
+    "mister_matches": {
+        "captured_at": TS,
+        "gw": pl.Int32,
+        "fpl_id": pl.Int32,
+        "mister_id": pl.Int32,
+        "mister_name": pl.Utf8,
+        "position": pl.Utf8,
+        "home": pl.Utf8,
+        "away": pl.Utf8,
+        "goals_home": pl.Int32,
+        "goals_away": pl.Int32,
+        "rating": pl.Float64,
+        "points": pl.Int32,
+        "base_points": pl.Int32,
+        "provider": pl.Utf8,
+        **{f"ss_{k}": pl.Float64 for k in (
+            "accurateCross accurateKeeperSweeper accurateLongBalls accuratePass "
+            "aerialLost aerialWon bigChanceCreated bigChanceMissed "
+            "blockedScoringAttempt challengeLost clearanceOffLine dispossessed "
+            "duelLost duelWon errorLeadToAGoal errorLeadToAShot expectedAssists "
+            "expectedGoals fouls goalAssist goalsPrevented goals goodHighClaim "
+            "hitWoodwork interceptionWon keyPass lastManTackle minutesPlayed "
+            "onTargetScoringAttempt outfielderBlock ownGoals penaltyConceded "
+            "penaltyMiss penaltySave penaltyWon possessionLostCtrl punches "
+            "savedShotsFromInsideTheBox saves shotOffTarget totalClearance "
+            "totalContest totalCross totalKeeperSweeper totalLongBalls "
+            "totalOffside totalPass totalTackle touches wasFouled wonContest"
+        ).split()},
     },
 }
 
