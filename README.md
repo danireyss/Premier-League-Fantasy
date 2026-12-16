@@ -1,132 +1,128 @@
 # flive
 
-A Premier League dashboard built on the FPL API alone — no API key, no paid
-feed, no second provider. Polars for the analytics, Streamlit for the UI,
-parquet for the store, uv for everything else.
+A Streamlit + Polars toolkit for winning a **Mister** fantasy league
+(mister.mundodeportivo.com) in the Premier League.
 
-Three things it does that FPL itself does not: it keeps a history of the live
-feed FPL forgets, it ranks players against their positional peers rather than
-against everyone, and it projects expected points for fixtures that have not
-been played yet.
+Mister doesn't score like FPL. A player's points come from his **Sofascore
+match rating**, converted through a band table, plus a goal bonus by position.
+So this app forecasts *ratings*, not FPL events, and turns them into expected
+points under the league's own rules. It also helps with the money side:
+captain choice, buys within budget, and what rivals can afford.
 
-## What it shows
+Player stats come from the public FPL API, which needs no key. Ratings, points,
+values, owners and clauses come from your own logged-in Mister account, through
+small browser scripts (see [Mister data](#mister-data)).
 
-Six tabs.
-
-**Matches** — live scores, team xG, and a cumulative-xG timeline for a chosen
-fixture, beside the players gaining the most in the last *n* minutes. Between
-gameweeks it shows the schedule instead: recent results, and what is coming
-with kickoff times and difficulty.
-
-**Players** — season totals for everyone, filterable by position, club and
-minutes, on totals or per-90, with an xG-against-xA scatter.
-
-**Compare** — two to four players side by side, each metric as a percentile
-against positional peers, plus raw numbers and a delta column for exactly two.
-
-**Projection** — expected points for fixtures not yet played, under the
-scoring of the league this is actually played in. BeManager does not pay for
-events the way FPL does: it converts the Sofascore match rating through a band
-table and pays a goal bonus on top. So the model projects a *rating*, and since
-the bands are a step function it integrates a distribution across them rather
-than looking up a point estimate:
+## Scoring model
 
 ```
-xP = P(features) × E[band points | rating ~ N(mu, sigma)]
-     + goal bonus × xG + assist bonus × xA
+points = band(Sofascore rating) + goal bonus × goals + red-card penalty
 ```
 
-That changes what is worth owning. Involvement beats end product, a bad game
-costs real points — the table runs to −4 — and a substitute's cameo is cheap
-rather than wasted, since Sofascore rates from ten minutes and everyone starts
-at 6.5. The tab ranks on ceiling (chance of a 10+ return) and floor (chance of
-a negative one) as well as on the total.
+| Rating | Points | Rating | Points |
+|---|---|---|---|
+| 9.3–10 | 12 | 6.8–6.9 | 4 |
+| 8.6–9.2 | 11 | 6.6–6.7 | 3 |
+| 8.0–8.5 | 10 | 6.4–6.5 | 2 |
+| 7.8–7.9 | 9 | 6.2–6.3 | 1 |
+| 7.6–7.7 | 8 | 6.0–6.1 | 0 |
+| 7.4–7.5 | 7 | 5.8–5.9 | −1 |
+| 7.2–7.3 | 6 | 5.4–5.7 | −2 |
+| 7.0–7.1 | 5 | 5.0–5.3 | −3 |
+| | | 0–4.9 | −4 |
 
-Filterable by gameweek, position, club, price, minutes and name. Club attack
-and defence ratings come from matches already played, so it has nothing to show
-until the season's first gameweek has finished.
+- **Goal bonus:** DEF +5, MID +4, FWD +3. It uses the position *Mister* lists the player at.
+- **Assists:** no bonus.
+- **Captain:** multiplied by his market value: under €5M ×3, €5M–€10M ×2, €10M and over ×1.5. The best captain is often a cheap player, not the top scorer.
 
-**Read the caveats in the tab.** Sofascore's rating is a machine-learning model
-that weights each action by context, so no fixed tariff over FPL totals can
-reproduce it — and of its five categories, *passing* and *dribbling* have no
-counter anywhere in this feed. Of the eight negative factors it names, the feed
-carries three. Constants are marked `[DOC]` in `config.py` where Sofascore
-publishes the value and `[PRIOR]` where the number is a guess.
+The band table was checked exactly against several thousand real Mister
+player-matches. Rules that aren't confirmed are marked `[ASSUMPTION]` in
+`src/flive/config.py`.
 
-The way out is ground truth. The tab has a panel for recording what players
-actually returned, and each player's own recorded ratings progressively
-displace the structural estimate for him — half-and-half at four ratings. The
-FPL scoring model stays in `project.py` and `queries.projections` so the two
-can be compared.
+**The rating model** (`rating_model.py`) is fitted, not hand-tuned:
+- **Base level:** by position and role (starter or cameo).
+- **Player effect:** shrunk toward the average with empirical Bayes, and nudged by touch volume.
+- **Start or cameo:** a mixture weighted by the chance he starts.
+- **Fixture context:** expected goals for and against, and home or away.
+- **Output:** a full distribution over the bands, so the app reports a ceiling (P(10+)) and a floor (P(negative)) as well as the expected points.
 
-**Fantasy** — live gameweek scoring beside the performance driving it. Fills
-once a gameweek is under way.
+Every change is measured with a walk-forward backtest (`flive-backtest`)
+against simple reference models.
 
-**Prices** — players whose price or ownership has moved, over a chosen window.
+## Pages
 
-## How to start it
+| Page | What it's for |
+|---|---|
+| **This Gameweek** | Captain advice for your real squad, your projected XI, the predicted best XI across the league, top picks, team-news overrides |
+| **My Team** | Your best XI on a pitch, an optimizer (best buys within your money), one-for-one swaps, a squad editor for what-ifs |
+| **Projection** | Expected points for upcoming gameweeks; filter by position, club, minutes and cost (clause if owned, value if free) |
+| **Players** | Season stats from Mister's Sofascore lines, xG/xA scatter, positional profiles (rank on any one or two sides), cost filter |
+| **Compare** | Two to four players: expected points, cost, owner and fixtures, a playing-style chart, the full stat table |
+| **Fixtures** | Difficulty ticker from club attack and defence ratings built from match-by-match xG |
+| **Prices** | Value and ownership movers |
+| **Rivals** | Estimated cash for every manager, who can afford whose clause, transfer logs |
+| **Matches / Fantasy** | Live scores, xG timelines and live gameweek scoring |
 
-```bash
+## Getting started
+
+```sh
 uv sync
+cp .env.example .env          # set FLIVE_MANAGER to your Mister manager name
+uv run flive-ingest           # FPL ingest daemon; keep it running
+uv run streamlit run app.py --server.address localhost
 ```
 
-Two processes, always — one writes, one reads:
+Or both at once: `docker compose up`.
 
-```bash
-uv run flive-ingest                    # terminal 1 — the daemon, writes
-uv run streamlit run app.py            # terminal 2 — the dashboard, reads
+Data lives in `./data` (gitignored); set `FLIVE_DATA_DIR` to move it. The app
+only reads, so start the ingest first.
+
+### Commands
+
+| Command | Does |
+|---|---|
+| `flive-ingest` | FPL live and slow loops into the parquet store |
+| `flive-backfill` | FPL per-match history for settled gameweeks |
+| `flive-compact` | Compact the append-only store (daily) |
+| `flive-mister-import <json>` | Import Mister ratings and Sofascore stat lines |
+| `flive-mister-values <psv>` | Import Mister values, owners and clauses |
+| `flive-rivals-import <json>` | Import the league feed, squads and your balance |
+| `flive-rivals-anchor <manager> <€M>` | Pin a rival's known balance |
+| `flive-team-news <json>` | Set lineup or injury overrides |
+| `flive-backtest [--set K=V]` | Walk-forward accuracy against reference models |
+
+Run them with `uv run`. Tests: `uv run --with pytest pytest tests -q`.
+Headless check of every page: `uv run python scripts/smoke_check.py`.
+
+## Mister data
+
+Mister has no public API, so `scripts/mister/` holds small scripts you run in
+your own logged-in browser tab on mister.mundodeportivo.com:
+
+| Script | Collects |
+|---|---|
+| `capture_values.js` | Every player's value, trend, owner and clause (Search page) |
+| `refresh_rivals.js` | League feed, every manager's squad and lineups, your balance |
+| `scrape_ratings.js` | Per-match Sofascore ratings and stat lines (resumable) |
+| `scan_owners.js` | Full ownership and value history (slow; rarely needed) |
+
+Each one posts its result to `scripts/mister/receiver.py`: a one-shot server
+on 127.0.0.1 that accepts only the Mister origin and writes one file. Then you
+import that file with the matching command above.
+
+The scripts only make the requests the site's own pages make. Run them sparingly:
+it's load on your account. If you're in more than one league, Mister serves
+whichever one is active, so check it before capturing.
+
+## Layout
+
+```
+app.py              navigation and shared sidebar
+ui/views/           one file per page
+ui/common.py        cached reads, palettes, formatting
+src/flive/          ingest, store, models, queries, optimizer, rivals
+scripts/            smoke check, Mister browser scripts
+tests/              pytest (never touches ./data)
 ```
 
-The app only ever reads. **Start the daemon first**, or every panel will be
-empty. Data lands in `./data`; set `FLIVE_DATA_DIR` to put it elsewhere.
-
-Both at once, dashboard on :8501:
-
-```bash
-docker compose up --build
-```
-
-And once a day, ideally from cron:
-
-```bash
-uv run flive-compact
-```
-
-## Possible improvements
-
-**Last season as a prior.** Every rate in the projection is season-to-date, so
-in August it rests on two or three matches. FPL's `/element-summary/{id}/`
-endpoint returns `history_past` — minutes, goals, assists, xG, xA and xGC per
-prior season — which would let a player's current rate be shrunk toward his
-last-season per-90 the way club ratings are already shrunk toward the league
-average. Note that xG only goes back to 2022/23 there, `defensive_contribution`
-only to 2024/25, and players new to the league have no history at all.
-
-**Club ratings from your own history.** The same problem one level up, and
-harder: `history_past` carries no team field, and FPL serves no past-season
-fixtures. Since FBref lost its Opta licence in January 2026 there is no free
-source for it either. The cheap fix is patience — the slow loop already
-snapshots everything to parquet, so running the daemon to season's end gives
-you last season's club ratings next August from data you already own.
-
-**Set-piece takers.** `penalties_order`, `corners_order` and `freekicks_order`
-are already ingested and stored, and nothing reads them. A club's penalty taker
-has a materially different goal rate to his xG per 90 alone suggests, and it is
-the largest signal currently sitting unused in the store.
-
-**A squad optimiser.** The projection ranks players individually; picking a
-best XI under FPL's budget, formation and three-per-club rules is the obvious
-next step, and is a straightforward knapsack over the numbers already produced.
-
-**Sharper scoring rules.** Goals conceded is modelled linearly where FPL's real
-rule steps every second goal, and own goals and missed penalties are not
-modelled at all.
-
-**Fixture-level history.** Player rates are season aggregates, so there is no
-home/away or opponent-adjusted split. `player_snapshots` accumulates the raw
-material for it a gameweek at a time.
-
----
-
-[NOTES.md](NOTES.md) has the design rationale, the projection's derivations,
-and the things that will bite you if you change the ingest or the schemas.
+[NOTES.md](NOTES.md) has older design notes on the ingest and the store.
