@@ -30,7 +30,15 @@ if pb.is_empty():
     )
 else:
     # Filters in one row above the chart.
-    f1, f2, f3, f4 = st.columns([2, 2, 2, 1.4])
+    # What buying him costs: his release clause if a manager owns him, his
+    # market value if he is free.
+    pb = pb.with_columns(
+        pl.when(pl.col("owner").is_not_null() & pl.col("clause_m").is_not_null())
+        .then(pl.col("clause_m"))
+        .otherwise(pl.col("price"))
+        .alias("buy_cost")
+    )
+    f1, f2, f3, f5, f4 = st.columns([2, 2, 2, 2, 1.4])
     with f1:
         pos = st.multiselect(
             "Position", ["GKP", "DEF", "MID", "FWD"], default=["DEF", "MID", "FWD"]
@@ -53,6 +61,18 @@ else:
                 f"regulars ({queries.peer_pool_minutes(pb)}+ minutes)."
             ),
         )
+    with f5:
+        # Uneven steps: most players cost under €30M, a few clauses run to
+        # hundreds, and a linear slider made the cheap end impossible to hit.
+        steps = [0, 1, 2, 3, 5, 7.5, 10, 15, 20, 25, 30, 40, 50, 75, 100, 150, 200, "Any"]
+        cost_lo, cost_hi = st.select_slider(
+            "Cost €M", steps, value=(0, "Any"),
+            format_func=lambda v: v if v == "Any" else f"€{v:g}M",
+            help=(
+                "What buying him would cost you: his release clause if another "
+                "manager owns him, his market value if he is free."
+            ),
+        )
     with f4:
         basis = st.radio("Basis", ["Totals", "Per 90"], horizontal=True)
 
@@ -61,6 +81,12 @@ else:
         view = view.filter(pl.col("position").is_in(pos))
     if teams:
         view = view.filter(pl.col("team_name").is_in(teams))
+    if cost_lo != 0 or cost_hi != "Any":
+        lo = 0.0 if cost_lo == "Any" else float(cost_lo)
+        cost_ok = pl.col("buy_cost") >= lo
+        if cost_hi != "Any":
+            cost_ok = cost_ok & (pl.col("buy_cost") <= float(cost_hi))
+        view = view.filter(cost_ok.fill_null(False))
 
     s1, s2 = st.columns([6, 1.4], vertical_alignment="bottom")
     with s1:
@@ -109,6 +135,7 @@ else:
             pl.col("team_name").alias("Team"),
             pl.col("position").alias("Pos"),
             pl.col("price").alias("€M"),
+            pl.col("buy_cost").round(1).alias("Cost €M"),
             queries.owner_expr(),
             pl.col("matches").alias("Matches"),
             pl.col("minutes").cast(pl.Int64).alias("Min"),

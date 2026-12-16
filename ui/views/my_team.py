@@ -1,8 +1,9 @@
-"""My Team: the optimizer (best buys for the real Mister squad), the saved
-squad, its best eleven, and the single swaps worth making."""
+"""My Team: your best eleven on a pitch, the optimizer (best buys for the real
+Mister squad), single-swap suggestions, and the saved-squad editor."""
 
 from __future__ import annotations
 
+import html
 import unicodedata
 
 import polars as pl
@@ -10,12 +11,19 @@ import streamlit as st
 
 from flive import optimizer, queries, squad
 
-from ui.common import _gameweeks, _league_projections, _players, eur
+from ui.common import _gameweeks, _league_projections, _players, _theme, eur
 
 BANK_KEY = "my_team_bank"   # read by the home page too
 SAVED_FLAG = "_my_team_saved"
 
+CAPTAIN_HELP = (
+    "Captain's points are multiplied by his Mister value: under €5M ×3, "
+    "€5M–€10M ×2, €10M+ ×1.5. So the pick is the starter with the most extra "
+    "points, (multiplier − 1) × xP — often a cheap player, not the top scorer."
+)
 
+
+# --- cached reads ----------------------------------------------------------------
 # Keyed on the squad itself, so a saved change is a new entry anyway; the save
 # handler clears them as well so nothing stale outlives its TTL.
 @st.cache_data(ttl=300, show_spinner=False)
@@ -30,55 +38,6 @@ def _transfers(ids: tuple[int, ...], gws: tuple[int, ...], bank: float) -> pl.Da
     )
 
 
-def _clear_caches() -> None:
-    _squad_proj.clear()
-    _transfers.clear()
-
-
-CAPTAIN_HELP = (
-    "Captain's points are multiplied by his Mister value: under €5M ×3, "
-    "€5M–€10M ×2, €10M+ ×1.5. So the pick is the starter with the most extra "
-    "points, (multiplier − 1) × xP — often a cheap player, not the top scorer."
-)
-
-
-def _card(row: dict, captain: int | None, vice: int | None) -> None:
-    is_cap, is_vice = row["fpl_id"] == captain, row["fpl_id"] == vice
-    mark = " (C)" if is_cap else " (V)" if is_vice else ""
-    rating = f"{row['rating_mu']:.2f}" if row.get("rating_mu") is not None else "—"
-    with st.container(border=True):
-        st.markdown(f"**{row['web_name']}{mark}**")
-        st.caption(f"{row['team_name']} · {row['xp']:.1f} xP · {rating}")
-        if (is_cap or is_vice) and row.get("multiplier") is not None:
-            st.caption(f"×{row['multiplier']:g} · +{row['captain_extra']:.1f} as captain")
-
-
-def _line(rows: list[dict], captain: int | None, vice: int | None, width: int = 5) -> None:
-    """One line of the pitch, centred in a five-slot row."""
-    n = len(rows)
-    pad = (width - n) / 2
-    weights = ([pad] if pad > 0 else []) + [1] * n + ([pad] if pad > 0 else [])
-    cols = st.columns(weights)
-    offset = 1 if pad > 0 else 0
-    for i, row in enumerate(rows):
-        with cols[i + offset]:
-            _card(row, captain, vice)
-
-
-st.title("My Team")
-
-if st.session_state.pop(SAVED_FLAG, False):
-    st.toast("Squad saved.", icon=":material/check:")
-
-board = _players()
-saved = squad.load_squad()
-
-if board.is_empty():
-    st.info("No player data yet — start the ingest daemon with `uv run flive-ingest`.")
-    st.stop()
-
-
-# --- Optimizer -----------------------------------------------------------------
 @st.cache_data(ttl=300, show_spinner=False)
 def _optimize(ids: tuple[int, ...], gws: tuple[int, ...], budget: float, max_buys: int,
               reserve: float, extra: tuple[int, ...]) -> dict:
@@ -88,132 +47,101 @@ def _optimize(ids: tuple[int, ...], gws: tuple[int, ...], budget: float, max_buy
     )
 
 
-def _optimizer_section() -> None:
-    st.subheader("Optimizer")
-    real = queries.my_mister_squad()
-    opt_ids = real or squad.load_squad()
-    if not opt_ids:
-        st.caption("No Mister squad captured and no saved squad — nothing to optimise.")
-        return
-    if not real:
-        st.caption("No Mister squad in the latest values capture — using the saved squad.")
-    upcoming = _gameweeks()
-    start = queries.next_deadline_gw()
-    ahead = [g for g in upcoming if start is None or g >= start]
-    if not ahead:
-        st.caption("No upcoming gameweeks to plan for.")
-        return
+def _clear_caches() -> None:
+    _squad_proj.clear()
+    _transfers.clear()
 
-    free = board.filter(pl.col("owner").is_null() & pl.col("price").is_not_null()) \
-        if "owner" in board.columns else board.head(0)
-    free_labels = {
-        f"{r['web_name']} · {r['team_name']} · {eur(r['price'])}": r["fpl_id"]
-        for r in free.sort("web_name").iter_rows(named=True)
-    }
-    c1, c2, c3, c4 = st.columns(4)
-    money = c1.number_input("Money €M", -100.0, 1000.0,
-                            float(st.session_state.get(BANK_KEY, squad.load_bank())),
-                            step=0.1, format="%.1f", key="opt_money",
-                            help="Your Mister balance. Remembered between sessions.")
-    if float(money) != squad.load_bank():
-        squad.save_bank(float(money))
-    st.session_state[BANK_KEY] = float(money)
-    horizon = c2.number_input("Gameweeks", 1, len(ahead), min(4, len(ahead)), key="opt_horizon",
-                              help=f"How many gameweeks to plan for, from GW{ahead[0]}.")
-    max_buys = c3.number_input("Max buys", 1, 3, 3, key="opt_buys")
-    reserve = c4.number_input("Keep in reserve €M", 0.0, 1000.0, 0.0, step=1.0, format="%.1f",
-                              key="opt_reserve")
-    market = st.multiselect(
-        "Free market players available today", list(free_labels), key="opt_market",
-        help="Mister's daily market isn't captured — tick who is on it today. "
-             "Players owned by other managers are always considered, at their clause.",
+
+# --- pitch ------------------------------------------------------------------------
+_PITCH = {
+    "dark": dict(grass="#1f3a2a", stripe="#234131", line="rgba(255,255,255,.18)",
+                 chip="#1a1a19", text="#f2f1ec", sub="#b9b8ae", bench="#262624"),
+    "light": dict(grass="#3f8f5a", stripe="#46996a", line="rgba(255,255,255,.45)",
+                  chip="#ffffff", text="#1f1f1d", sub="#5d5c57", bench="#f0efec"),
+}
+_GOLD, _SILVER, _WARN = "#e0a400", "#9aa3ad", "#e66767"
+
+
+def _chip(row: dict, captain: int | None, vice: int | None, fx: dict[int, str],
+          c: dict) -> str:
+    fid = row["fpl_id"]
+    badge = ""
+    if fid == captain:
+        mult = row.get("multiplier")
+        badge = (f"<span class='mt-badge' style='background:{_GOLD}'>C"
+                 f"{f' ×{mult:g}' if mult else ''}</span>")
+    elif fid == vice:
+        badge = f"<span class='mt-badge' style='background:{_SILVER}'>V</span>"
+    p_start = row.get("p_start")
+    risk = (f"<div class='mt-risk' style='color:{_WARN}'>⚠ {p_start:.0%} to start</div>"
+            if p_start is not None and p_start < 0.7 else "")
+    xp = row.get("xp")
+    return (
+        f"<div class='mt-chip' style='background:{c['chip']};color:{c['text']}'>"
+        f"{badge}<div class='mt-name'>{html.escape(row['web_name'])}</div>"
+        f"<div class='mt-sub' style='color:{c['sub']}'>{html.escape(row['team_name'])}"
+        f" · {html.escape(fx.get(fid, '—'))}</div>"
+        f"<div class='mt-xp'>{'—' if xp is None else f'{xp:.1f}'}"
+        f"<span style='color:{c['sub']};font-weight:400;font-size:.7rem'> xP</span></div>"
+        f"{risk}</div>"
     )
-    gws = tuple(ahead[: int(horizon)])
-    gw_span = f"GW{gws[0]}" if len(gws) == 1 else f"GW{gws[0]}–{gws[-1]}"
-    with st.spinner("Scoring every target…"):
-        res = _optimize(tuple(opt_ids), gws, float(money), int(max_buys), float(reserve),
-                        tuple(free_labels[m] for m in market))
-    if res["base_xi"] is None:
-        st.warning("This squad can't field a legal eleven, so there's no baseline to improve on.")
-        return
-
-    plan = res["plan"]
-    if plan.is_empty():
-        st.info(f"No buy adds 0.5+ xP over {gw_span} within €{res['spendable']:.1f}M.")
-    else:
-        names = " + ".join(plan["web_name"].to_list())
-        st.success(
-            f"**Buy {names}** → **+{res['final_xp'] - res['base_xp']:.1f} xP** over {gw_span}, "
-            f"€{plan['money_left'][-1]:.1f}M left.", icon=":material/trending_up:")
-        st.dataframe(
-            plan.select("web_name", "position", "team_name", "how", "owner", "cost", "gain"),
-            hide_index=True, width="stretch",
-            column_config={
-                "web_name": "Player", "position": st.column_config.TextColumn("Pos", width="small"),
-                "team_name": "Club", "how": "How", "owner": "From",
-                "cost": st.column_config.NumberColumn("Cost", format="€%.1fM"),
-                "gain": st.column_config.NumberColumn("xP gain", format="+%.1f"),
-            },
-        )
-    st.caption("Projections; rank order is more reliable than exact numbers. "
-               "Squad size and per-club limits aren't enforced — Mister's aren't known.")
-
-    alts = res["alternatives"]
-    if not alts.is_empty():
-        st.markdown("**Alternatives** — combos that keep more money back")
-        st.dataframe(
-            alts.select("combo", "cost", "money_left", "gain", "gain_per_gw", "captain"),
-            hide_index=True, width="stretch",
-            column_config={
-                "combo": "Buy", "cost": st.column_config.NumberColumn("Cost", format="€%.1fM"),
-                "money_left": st.column_config.NumberColumn("Money left", format="€%.1fM"),
-                "gain": st.column_config.NumberColumn("xP gain", format="+%.1f"),
-                "gain_per_gw": st.column_config.NumberColumn("Per GW", format="+%.1f"),
-                "captain": "Captain",
-            },
-        )
-
-    fxi = res["final_xi"]
-    if not plan.is_empty() and fxi is not None:
-        starters = fxi["starters"]
-        cap = starters.filter(pl.col("fpl_id") == fxi["captain"]).row(0, named=True) \
-            if fxi["captain"] is not None else None
-        line = ", ".join(
-            f"{pos}: " + ", ".join(starters.filter(pl.col("position") == pos)["web_name"].to_list())
-            for pos in squad.POSITIONS if starters.filter(pl.col("position") == pos).height
-        )
-        cap_txt = (f" · captain **{cap['web_name']}** ×{fxi['captain_multiplier']:g} "
-                   f"(+{fxi['captain_bonus']:.1f})" if cap else "")
-        st.markdown(f"**XI after the plan** · {fxi['formation']} · {fxi['xp']:.1f} xP{cap_txt}")
-        st.caption(line)
-        sells = res["bench_after"]
-        if not sells.is_empty():
-            st.caption("Consider selling (out of the XI after the plan): " + ", ".join(
-                f"{r['web_name']} ({r['position']}, {r['xp']:.1f} xP)"
-                for r in sells.sort("xp").iter_rows(named=True)))
-
-    singles = res["singles"]
-    if not singles.is_empty():
-        with st.expander("Top 15 single buys"):
-            st.dataframe(
-                singles.head(15).select("web_name", "position", "team_name", "how", "owner",
-                                        "cost", "xp", "gain", "gain_per_m"),
-                hide_index=True, width="stretch",
-                column_config={
-                    "web_name": "Player", "position": st.column_config.TextColumn("Pos", width="small"),
-                    "team_name": "Club", "how": "How", "owner": "From",
-                    "cost": st.column_config.NumberColumn("Cost", format="€%.1fM"),
-                    "xp": st.column_config.NumberColumn("xP", format="%.1f"),
-                    "gain": st.column_config.NumberColumn("XI gain", format="+%.1f"),
-                    "gain_per_m": st.column_config.NumberColumn("Gain/€M", format="%.2f"),
-                },
-            )
 
 
-_optimizer_section()
+def _pitch(xi: dict, fx: dict[int, str]) -> None:
+    c = _PITCH[_theme()]
+    starters = xi["starters"]
+    rows_html = []
+    # Forwards at the top, keeper at the bottom: how a pitch is usually read.
+    for pos in reversed(squad.POSITIONS):
+        line = starters.filter(pl.col("position") == pos).sort("xp", descending=True)
+        if line.height:
+            chips = "".join(_chip(r, xi["captain"], xi["vice_captain"], fx, c)
+                            for r in line.iter_rows(named=True))
+            rows_html.append(f"<div class='mt-row'>{chips}</div>")
+    bench = xi["bench"]
+    bench_html = "".join(
+        f"<div style='display:flex;flex-direction:column;align-items:center;gap:2px'>"
+        f"<span style='font-size:.7rem;color:{c['sub']}'>{i + 1}. {r['position']}</span>"
+        f"{_chip(r, None, None, fx, c)}</div>"
+        for i, r in enumerate(bench.iter_rows(named=True))
+    )
+    st.html(f"""
+<style>
+.mt-pitch{{background:repeating-linear-gradient(180deg,{c['grass']} 0 56px,{c['stripe']} 56px 112px);
+  border-radius:14px;padding:18px 8px;position:relative;overflow:hidden;
+  border:2px solid {c['line']}}}
+.mt-pitch:before{{content:'';position:absolute;left:8%;right:8%;top:50%;border-top:2px solid {c['line']}}}
+.mt-pitch:after{{content:'';position:absolute;left:50%;top:50%;width:110px;height:110px;
+  margin:-55px 0 0 -55px;border:2px solid {c['line']};border-radius:50%}}
+.mt-row{{display:flex;justify-content:space-evenly;gap:8px;margin:10px 0;position:relative;z-index:1}}
+.mt-chip{{position:relative;width:132px;border-radius:10px;padding:8px 6px 6px;text-align:center;
+  box-shadow:0 2px 6px rgba(0,0,0,.35);font-family:inherit}}
+.mt-name{{font-weight:700;font-size:.9rem;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}}
+.mt-sub{{font-size:.7rem;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}}
+.mt-xp{{font-size:1.15rem;font-weight:700;margin-top:2px}}
+.mt-risk{{font-size:.65rem;font-weight:600}}
+.mt-badge{{position:absolute;top:-9px;right:-6px;color:#111;font-weight:800;font-size:.7rem;
+  border-radius:10px;padding:1px 7px;box-shadow:0 1px 3px rgba(0,0,0,.4)}}
+.mt-bench{{display:flex;gap:10px;flex-wrap:wrap;justify-content:center;margin-top:10px;
+  background:{c['bench']};border-radius:12px;padding:10px}}
+</style>
+<div class='mt-pitch'>{''.join(rows_html)}</div>
+{f"<div class='mt-bench'>{bench_html}</div>" if bench.height else ""}
+""")
 
-# --- Squad editor --------------------------------------------------------------
 
+def _fixture_map(ids: tuple[int, ...], gws: tuple[int, ...]) -> dict[int, str]:
+    """fpl_id -> 'LIV (A), EVE (H)' over the chosen gameweeks."""
+    proj = _league_projections(gws)
+    if proj.is_empty() or "opponent" not in proj.columns:
+        return {}
+    out: dict[int, list[str]] = {}
+    for r in proj.filter(pl.col("fpl_id").is_in(list(ids))).sort("gw").iter_rows(named=True):
+        out.setdefault(r["fpl_id"], []).append(f"{(r['opponent'] or '?')[:3].upper()} ({r['venue']})")
+    return {k: ", ".join(v) for k, v in out.items()}
+
+
+# --- squad editor helpers ----------------------------------------------------------
 def _fold(text: str) -> str:
     """Drop accents, so typing "ruben" finds "Rúben"."""
     text = unicodedata.normalize("NFKD", text.replace("ß", "ss"))
@@ -232,46 +160,309 @@ def _search_alias(web_name: str, full_name: str | None) -> str:
     return "" if not alias or alias.lower() == web_name.lower() else alias
 
 
-# Options are the display strings themselves; a duplicate (same name, club and
-# price) gets its id appended so every label maps back to exactly one player.
-labels: dict[int, str] = {}
-seen: set[str] = set()
-for r in board.select("fpl_id", "web_name", "full_name", "team_name", "price").iter_rows(named=True):
-    alias = _search_alias(r["web_name"], r["full_name"])
-    text = f"{r['web_name']} · {r['team_name']} · {eur(r['price'])}" + (f" · {alias}" if alias else "")
-    if text in seen:
-        text = f"{text} · #{r['fpl_id']}"
-    seen.add(text)
-    labels[r["fpl_id"]] = text
-ids_by_label = {v: k for k, v in labels.items()}
-by_pos = {
-    pos: board.filter(pl.col("position") == pos).sort("web_name")["fpl_id"].to_list()
-    for pos in squad.POSITIONS
-}
+# =====================================================================================
+st.title("My Team")
 
-with st.expander("Edit squad", expanded=not saved, icon=":material/edit:"):
-    with st.form("squad_editor", border=False):
+if st.session_state.pop(SAVED_FLAG, False):
+    st.toast("Squad saved.", icon=":material/check:")
+
+board = _players()
+if board.is_empty():
+    st.info("No player data yet — start the ingest daemon with `uv run flive-ingest`.")
+    st.stop()
+
+gw_options = _gameweeks()
+if not gw_options:
+    st.info("No fixture list yet — start the ingest daemon with `uv run flive-ingest`.")
+    st.stop()
+
+real = queries.my_mister_squad()
+saved = squad.load_squad()
+next_gw = queries.next_deadline_gw()
+ahead = [g for g in gw_options if next_gw is None or g >= next_gw] or gw_options
+
+# --- controls: which squad, which gameweeks, how much money ------------------------
+c1, c2, c3 = st.columns([1.6, 2.4, 1.2])
+sources = [s for s, ok in (("Mister (live)", bool(real)), ("Saved squad", bool(saved))) if ok]
+with c1:
+    source = st.segmented_control(
+        "Squad", sources or ["Saved squad"], default=(sources or ["Saved squad"])[0],
+        key="mt_source",
+        help="Mister (live) is the squad you own on Mister, from the latest values "
+             "capture. Saved squad is the one in the Edit squad tab, for what-ifs.",
+    ) or (sources or ["Saved squad"])[0]
+with c2:
+    gws = st.multiselect(
+        "Gameweeks", gw_options, default=[g for g in [next_gw] if g in gw_options] or gw_options[:1],
+        key="my_team_gws", help="Pick several to plan a run; a double gameweek counts twice.",
+    )
+with c3:
+    money = st.number_input(
+        "Money €M", -100.0, 1000.0, float(st.session_state.get(BANK_KEY, squad.load_bank())),
+        step=0.1, format="%.1f", key="mt_money",
+        help="Your Mister balance, used by the optimizer and transfer suggestions. "
+             "Remembered between sessions.",
+    )
+if float(money) != squad.load_bank():
+    squad.save_bank(float(money))
+st.session_state[BANK_KEY] = float(money)
+
+ids = tuple(real if source == "Mister (live)" and real else saved)
+gw_key = tuple(sorted(gws))
+gw_txt = (f"GW{gw_key[0]}" if len(gw_key) == 1 else f"GW{gw_key[0]}–{gw_key[-1]}") if gw_key else ""
+
+# --- summary strip ---------------------------------------------------------------
+xi = proj = None
+problems: list[str] = []
+if ids and gw_key and not _league_projections(gw_key).is_empty():
+    proj = _squad_proj(ids, gw_key)
+    problems = squad.squad_problems(proj)
+    try:
+        xi = squad.best_xi(proj)
+    except ValueError:
+        xi = None
+
+names = dict(zip(proj["fpl_id"].to_list(), proj["web_name"].to_list())) if proj is not None else {}
+m1, m2, m3, m4 = st.columns(4)
+m1.metric(f"Expected points {gw_txt}".strip(), f"{xi['xp']:.1f}" if xi else "—", border=True,
+          help="The best eleven's xP, including the captain's extra points.")
+cap_mult = xi.get("captain_multiplier") if xi else None
+m2.metric("Captain", names.get(xi["captain"], "—") if xi else "—",
+          f"×{cap_mult:g} · +{xi['captain_bonus']:.1f} xP" if cap_mult else None,
+          delta_color="off", border=True, help=CAPTAIN_HELP)
+m3.metric("Formation", xi["formation"] if xi else "—", border=True)
+m4.metric("Money", eur(float(money)), border=True)
+for label, key in (("Captain", "captain_notes"), ("Vice", "vice_notes")):
+    for note in (xi.get(key) if xi else None) or []:
+        st.caption(f":material/warning: {label}: {note}")
+if problems:
+    st.warning("Squad check: " + " · ".join(problems), icon=":material/rule:")
+
+t_xi, t_opt, t_tr, t_edit = st.tabs([
+    ":material/sports_soccer: Lineup", ":material/auto_awesome: Optimizer",
+    ":material/swap_horiz: Swaps", ":material/edit: Edit squad",
+])
+
+# --- Lineup ----------------------------------------------------------------------
+with t_xi:
+    if not ids:
+        st.info("No squad yet. Pick one in **Edit squad**.")
+    elif not gw_key:
+        st.info("Pick at least one gameweek above.")
+    elif proj is None:
+        st.warning("Nothing to project yet: club ratings need at least one finished gameweek.")
+    elif xi is None:
+        st.warning("This squad can't field a legal eleven yet — fill the missing positions.")
+    else:
+        _pitch(xi, _fixture_map(ids, gw_key))
+        vice = xi["vice_captain"]
+        st.caption(
+            f"Best eleven for {gw_txt} by expected points (xP). **C** is the captain, "
+            f"**V** the vice ({names.get(vice, '—')}, takes the armband if the captain doesn't "
+            "play). ⚠ marks a player under 70% to start. Bench is in order."
+        )
+        with st.expander("Squad table"):
+            st.dataframe(
+                proj.sort("xp", descending=True).select(
+                    "web_name", "position", "team_name", "xp", "p_start", "rating_mu",
+                    "price", "clause_m"),
+                hide_index=True, width="stretch",
+                column_config={
+                    "web_name": "Player", "position": st.column_config.TextColumn("Pos", width="small"),
+                    "team_name": "Club",
+                    "xp": st.column_config.ProgressColumn("xP", format="%.1f", min_value=0.0,
+                                                          max_value=max(float(proj["xp"].max() or 1), 1.0)),
+                    "p_start": st.column_config.NumberColumn("Start %", format="percent"),
+                    "rating_mu": st.column_config.NumberColumn("Rating", format="%.2f"),
+                    "price": st.column_config.NumberColumn("Value", format="€%.1fM"),
+                    "clause_m": st.column_config.NumberColumn("Clause", format="€%.1fM"),
+                },
+            )
+
+# --- Optimizer -------------------------------------------------------------------
+with t_opt:
+    opt_ids = real or saved
+    if not opt_ids:
+        st.caption("No Mister squad captured and no saved squad — nothing to optimise.")
+    else:
+        st.caption("Best buys for your **Mister** squad"
+                   + ("" if real else " (none captured — using the saved squad)")
+                   + f", spending the {eur(float(money))} above.")
+        free = board.filter(pl.col("owner").is_null() & pl.col("price").is_not_null()) \
+            if "owner" in board.columns else board.head(0)
+        free_labels = {
+            f"{r['web_name']} · {r['team_name']} · {eur(r['price'])}": r["fpl_id"]
+            for r in free.sort("web_name").iter_rows(named=True)
+        }
+        o1, o2, o3 = st.columns(3)
+        horizon = o1.number_input("Plan horizon (gameweeks)", 1, len(ahead), min(4, len(ahead)),
+                                  key="opt_horizon", help=f"Counted from GW{ahead[0]}.")
+        max_buys = o2.number_input("Max buys", 1, 3, 3, key="opt_buys")
+        reserve = o3.number_input("Keep in reserve €M", 0.0, 1000.0, 0.0, step=1.0,
+                                  format="%.1f", key="opt_reserve")
+        market = st.multiselect(
+            "Free players on today's market", list(free_labels), key="opt_market",
+            placeholder="Optional — tick who's on Mister's market today",
+            help="Mister's daily market isn't captured. Players owned by other managers "
+                 "are always considered, at their clause.",
+        )
+        ogws = tuple(ahead[: int(horizon)])
+        span = f"GW{ogws[0]}" if len(ogws) == 1 else f"GW{ogws[0]}–{ogws[-1]}"
+        with st.spinner("Scoring every target…"):
+            res = _optimize(tuple(opt_ids), ogws, float(money), int(max_buys), float(reserve),
+                            tuple(free_labels[m] for m in market))
+        if res["base_xi"] is None:
+            st.warning("This squad can't field a legal eleven, so there's no baseline to improve on.")
+        else:
+            plan = res["plan"]
+            if plan.is_empty():
+                st.info(f"No buy adds 0.5+ xP over {span} within €{res['spendable']:.1f}M.")
+            else:
+                gain = res["final_xp"] - res["base_xp"]
+                with st.container(border=True):
+                    st.markdown(f"#### :material/trending_up: Recommended: buy "
+                                f"{' + '.join(plan['web_name'].to_list())}")
+                    k1, k2, k3 = st.columns(3)
+                    k1.metric(f"Extra xP, {span}", f"+{gain:.1f}")
+                    k2.metric("Total cost", eur(float(plan["cost"].sum())))
+                    k3.metric("Money left", eur(float(plan["money_left"][-1])))
+                    st.dataframe(
+                        plan.select("web_name", "position", "team_name", "how", "owner", "cost", "gain"),
+                        hide_index=True, width="stretch",
+                        column_config={
+                            "web_name": "Player", "position": st.column_config.TextColumn("Pos", width="small"),
+                            "team_name": "Club", "how": "How", "owner": "From",
+                            "cost": st.column_config.NumberColumn("Cost", format="€%.1fM"),
+                            "gain": st.column_config.NumberColumn("xP gain", format="+%.1f"),
+                        },
+                    )
+                    fxi = res["final_xi"]
+                    if fxi is not None:
+                        fst = fxi["starters"]
+                        cap = fst.filter(pl.col("fpl_id") == fxi["captain"]).row(0, named=True) \
+                            if fxi["captain"] is not None else None
+                        st.markdown(
+                            f"**XI after buying** · {fxi['formation']} · {fxi['xp']:.1f} xP"
+                            + (f" · captain **{cap['web_name']}** ×{fxi['captain_multiplier']:g}"
+                               if cap else ""))
+                        st.caption(" · ".join(
+                            f"**{pos}** " + ", ".join(fst.filter(pl.col("position") == pos)["web_name"].to_list())
+                            for pos in squad.POSITIONS if fst.filter(pl.col("position") == pos).height))
+                        sells = res["bench_after"]
+                        if not sells.is_empty():
+                            st.caption(":material/sell: Consider selling (out of the XI after): " + ", ".join(
+                                f"{r['web_name']} ({r['position']}, {r['xp']:.1f} xP)"
+                                for r in sells.sort("xp").iter_rows(named=True)))
+
+            alts = res["alternatives"]
+            if not alts.is_empty():
+                st.markdown("**Cheaper alternatives** — combos that keep more money back")
+                st.dataframe(
+                    alts.select("combo", "cost", "money_left", "gain", "gain_per_gw", "captain"),
+                    hide_index=True, width="stretch",
+                    column_config={
+                        "combo": "Buy", "cost": st.column_config.NumberColumn("Cost", format="€%.1fM"),
+                        "money_left": st.column_config.NumberColumn("Money left", format="€%.1fM"),
+                        "gain": st.column_config.NumberColumn("xP gain", format="+%.1f"),
+                        "gain_per_gw": st.column_config.NumberColumn("Per GW", format="+%.1f"),
+                        "captain": "Captain",
+                    },
+                )
+            singles = res["singles"]
+            if not singles.is_empty():
+                with st.expander("Top 15 single buys"):
+                    st.dataframe(
+                        singles.head(15).select("web_name", "position", "team_name", "how", "owner",
+                                                "cost", "xp", "gain", "gain_per_m"),
+                        hide_index=True, width="stretch",
+                        column_config={
+                            "web_name": "Player", "position": st.column_config.TextColumn("Pos", width="small"),
+                            "team_name": "Club", "how": "How", "owner": "From",
+                            "cost": st.column_config.NumberColumn("Cost", format="€%.1fM"),
+                            "xp": st.column_config.NumberColumn("xP", format="%.1f"),
+                            "gain": st.column_config.NumberColumn("XI gain", format="+%.1f"),
+                            "gain_per_m": st.column_config.NumberColumn("Gain/€M", format="%.2f"),
+                        },
+                    )
+            st.caption("Projections: the order is more reliable than the exact numbers. "
+                       "Squad size and per-club limits aren't enforced (Mister's aren't known).")
+
+# --- Swaps -----------------------------------------------------------------------
+with t_tr:
+    if not ids or not gw_key or proj is None:
+        st.info("Needs a squad and at least one gameweek.")
+    else:
+        st.caption(f"One-for-one swaps for the **{source.lower()}** over {gw_txt}, "
+                   f"with {eur(float(money))} to spend (sale value comes back).")
+        swaps = _transfers(ids, gw_key, float(money))
+        if swaps.is_empty():
+            st.success("No single swap gains xP with this money. Your squad is already the best "
+                       "one-for-one option.", icon=":material/check:")
+        else:
+            best = swaps.row(0, named=True)
+            st.markdown(f"**Best swap:** {best['out_name']} → **{best['in_name']}** "
+                        f"(+{best['xp_gain']:.2f} xP, {eur(best['bank_after'])} left)")
+            top = float(swaps["xp_gain"].max())
+            st.dataframe(
+                swaps.select(
+                    "position", "out_name", "in_name", "in_team",
+                    queries.owner_expr_for("in_owner", "in_price"),
+                    "in_cost", "xp_gain", "bank_after",
+                ),
+                hide_index=True, width="stretch",
+                column_config={
+                    "position": st.column_config.TextColumn("Pos", width="small"),
+                    "out_name": "Sell", "in_name": "Buy", "in_team": "Club",
+                    "Owner": st.column_config.TextColumn("Owner"),
+                    "in_cost": st.column_config.NumberColumn(
+                        "Cost", format="€%.1fM",
+                        help="Market value if he is free; his release clause if another "
+                             "manager owns him."),
+                    "xp_gain": st.column_config.ProgressColumn(
+                        "xP gain", format="+%.2f", min_value=0.0, max_value=max(top, 0.01)),
+                    "bank_after": st.column_config.NumberColumn("Money after", format="€%.1fM"),
+                },
+            )
+
+# --- Edit squad ------------------------------------------------------------------
+with t_edit:
+    st.caption("A saved squad for what-ifs. Pick **Saved squad** at the top to see its lineup "
+               "and swaps. Type any part of a name; accents don't matter.")
+    # Options are the display strings themselves; a duplicate (same name, club and
+    # price) gets its id appended so every label maps back to exactly one player.
+    labels: dict[int, str] = {}
+    seen: set[str] = set()
+    for r in board.select("fpl_id", "web_name", "full_name", "team_name", "price").iter_rows(named=True):
+        alias = _search_alias(r["web_name"], r["full_name"])
+        text = f"{r['web_name']} · {r['team_name']} · {eur(r['price'])}" + (f" · {alias}" if alias else "")
+        if text in seen:
+            text = f"{text} · #{r['fpl_id']}"
+        seen.add(text)
+        labels[r["fpl_id"]] = text
+    ids_by_label = {v: k for k, v in labels.items()}
+    by_pos = {
+        pos: board.filter(pl.col("position") == pos).sort("web_name")["fpl_id"].to_list()
+        for pos in squad.POSITIONS
+    }
+    if real and st.button("Copy my Mister squad here", icon=":material/content_copy:"):
+        squad.save_squad(list(real))
+        _clear_caches()
+        st.session_state[SAVED_FLAG] = True
+        st.rerun()
+    with st.form("squad_editor", border=True):
         picks: dict[str, list[int]] = {}
         cols = st.columns(2)
         for i, pos in enumerate(squad.POSITIONS):
             options = [labels[p] for p in by_pos[pos]]
             in_pos = set(by_pos[pos])
-            default = [labels[p] for p in saved if p in in_pos]
+            default = [labels[p] for p in saved if p in in_pos and p in labels]
             with cols[i % 2]:
                 # No per-position cap: the league does not set one.
                 chosen = st.multiselect(pos, options, default=default)
                 picks[pos] = [ids_by_label[c] for c in chosen]
-        bank = st.number_input(
-            "Money €M", -100.0, 1000.0, float(st.session_state.get(BANK_KEY, 0.0)),
-            step=0.1, format="%.1f",
-            help="Your Mister balance, for transfer suggestions. Kept for this "
-                 "browser session only — it is not saved with the squad.",
-        )
-        if st.form_submit_button("Save squad", type="primary"):
-            st.session_state[BANK_KEY] = float(bank)
+        if st.form_submit_button("Save squad", type="primary", icon=":material/save:"):
             chosen_ids = [fid for pos in squad.POSITIONS for fid in picks[pos]]
-            # With no per-position caps the total is the only limit, so it is
-            # checked here rather than left to raise inside save_squad.
+            # With no per-position caps the total is the only limit.
             if len(chosen_ids) > squad.SQUAD_SIZE:
                 st.error(
                     f"{len(chosen_ids)} players picked — a squad holds at most "
@@ -283,122 +474,6 @@ with st.expander("Edit squad", expanded=not saved, icon=":material/edit:"):
                 st.session_state[SAVED_FLAG] = True
                 st.rerun()
     st.caption(
-        "Any mix of positions; the best XI still needs 1 GK, 3+ DEF, 2+ MID "
-        "and 1+ FWD. Squad size (15) and the 3-per-club limit are FPL's — "
-        "BeManager's aren't documented."
-    )
-
-if not saved:
-    st.info("No squad saved yet. Pick your fifteen in **Edit squad** above.")
-    st.stop()
-
-# --- Gameweeks -----------------------------------------------------------------
-gw_options = _gameweeks()
-if not gw_options:
-    st.info(
-        "No fixture list yet. The slow loop writes it on its first tick — "
-        "start the ingest daemon with `uv run flive-ingest`."
-    )
-    st.stop()
-
-gws = st.multiselect(
-    "Gameweeks", gw_options,
-    default=[g for g in [queries.next_deadline_gw()] if g in gw_options] or gw_options[:1],
-    key="my_team_gws",
-    help="Pick several to plan a run; a double gameweek counts twice.",
-)
-if not gws:
-    st.info("Pick at least one gameweek.")
-    st.stop()
-gw_key = tuple(sorted(gws))
-
-if _league_projections(gw_key).is_empty():
-    st.warning(
-        "Nothing to project yet. Club attack and defence ratings "
-        "come from matches already played, so there is nothing to "
-        "build on until the season's first gameweek has finished."
-    )
-    st.stop()
-
-ids = tuple(saved)
-proj = _squad_proj(ids, gw_key)
-problems = squad.squad_problems(proj)
-if problems:
-    st.warning("Squad check: " + " · ".join(problems), icon=":material/rule:")
-
-# --- Best XI -------------------------------------------------------------------
-try:
-    xi = squad.best_xi(proj)
-except ValueError:
-    xi = None
-    st.warning("This squad can't field a legal eleven yet — fill the missing positions.")
-
-if xi is not None:
-    starters = xi["starters"]
-    names = dict(zip(proj["fpl_id"].to_list(), proj["web_name"].to_list()))
-    m1, m2, m3, m4 = st.columns(4)
-    m1.metric("Formation", xi["formation"], border=True)
-    m2.metric("XI xP", f"{xi['xp']:.1f}", border=True,
-              help="The eleven's xP plus the captain's extra points.")
-    cap_mult = xi.get("captain_multiplier")
-    m3.metric("Captain", names.get(xi["captain"], "—"),
-              f"×{cap_mult:g} · +{xi['captain_bonus']:.1f} xP" if cap_mult else None,
-              delta_color="off", border=True, help=CAPTAIN_HELP)
-    vice_mult = xi.get("vice_multiplier")
-    vice_extra = (starters.filter(pl.col("fpl_id") == xi["vice_captain"])["captain_extra"].item()
-                  if xi["vice_captain"] is not None and "captain_extra" in starters.columns else None)
-    m4.metric("Vice", names.get(xi["vice_captain"], "—"),
-              f"×{vice_mult:g} · +{vice_extra:.1f} xP" if vice_mult and vice_extra is not None else None,
-              delta_color="off", border=True, help="Takes the armband if the captain doesn't play.")
-    for label, key in (("Captain", "captain_notes"), ("Vice", "vice_notes")):
-        for note in xi.get(key) or []:
-            st.caption(f":material/warning: {label}: {note}")
-
-    st.subheader("Best XI")
-    for pos in squad.POSITIONS:
-        rows = starters.filter(pl.col("position") == pos).to_dicts()
-        if rows:
-            _line(rows, xi["captain"], xi["vice_captain"])
-
-    st.markdown("**Bench**")
-    bench = xi["bench"].to_dicts()
-    if bench:
-        bcols = st.columns(max(len(bench), 4))
-        for i, row in enumerate(bench):
-            with bcols[i]:
-                st.caption(f"{i + 1}. {row['position']}")
-                _card(row, None, None)
-
-# --- Transfers -----------------------------------------------------------------
-st.subheader("Transfer suggestions")
-bank = float(st.session_state.get(BANK_KEY, 0.0))
-swaps = _transfers(ids, gw_key, bank)
-if swaps.is_empty():
-    st.caption(f"No single swap gains xP with €{bank:.1f}M to spend.")
-else:
-    top = float(swaps["xp_gain"].max())
-    st.dataframe(
-        swaps.select(
-            "position", "out_name", "out_team", "out_price",
-            "in_name", "in_team", "in_price", queries.owner_expr_for("in_owner", "in_price"),
-            "in_cost", "xp_gain", "bank_after",
-        ),
-        hide_index=True, width="stretch",
-        column_config={
-            "position": st.column_config.TextColumn("Pos", width="small"),
-            "out_name": "Out", "out_team": "Out club",
-            "out_price": st.column_config.NumberColumn("€ out", format="€%.1fM"),
-            "in_name": "In", "in_team": "In club",
-            "in_price": st.column_config.NumberColumn("€ in", format="€%.1fM"),
-            "Owner": st.column_config.TextColumn("In owner"),
-            "in_cost": st.column_config.NumberColumn(
-                "Cost", format="€%.1fM",
-                help="Market value if he is free; his release clause if another "
-                     "manager owns him.",
-            ),
-            "xp_gain": st.column_config.ProgressColumn(
-                "xP gain", format="+%.2f", min_value=0.0, max_value=max(top, 0.01),
-            ),
-            "bank_after": st.column_config.NumberColumn("Money after", format="€%.1fM"),
-        },
+        "Any mix of positions; the best XI still needs 1 GK, 3+ DEF, 2+ MID and 1+ FWD. "
+        "Squad size (15) and the 3-per-club limit are FPL's — BeManager's aren't documented."
     )

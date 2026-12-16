@@ -198,27 +198,35 @@ def _profile_section(
         .rename({"label": "player"})
     )
 
-    rank_by = "All-round"
+    rank_by, rank_col = "All-round", "score"
     if rank and not complete.is_empty():
         # Ranking on one side rather than the mean asks a question that has
         # an answer: best ball-winner is not best creator, and a stay-at-home
-        # centre-back never wins an all-round race against a full-back.
-        options = ["All-round", *sides]
-        default = PROFILE_DEFAULT_RANK.get(position, "All-round")
-        rank_by = st.radio(
+        # centre-back never wins an all-round race against a full-back. Two
+        # sides rank on their mean (e.g. creativity + impact); none or all
+        # three is the all-round score.
+        default = PROFILE_DEFAULT_RANK.get(position)
+        picked = st.pills(
             "Rank by",
-            options,
-            index=options.index(default) if default in options else 0,
-            horizontal=True,
-            key=f"rank_by_{position}",
+            sides,
+            selection_mode="multi",
+            default=[default] if default in sides else None,
+            key=f"rank_sides_{position}",
             help=(
-                "All-round is the mean of the three side scores, each side "
-                "averaged first so none is weighted by how many columns it "
-                f"has. Pick a side to rank on that alone — for {noun}s they "
-                "can give very different answers."
+                "Pick one side to rank on it alone, two to rank on their "
+                "mean, or none (or all three) for the all-round score: the "
+                "mean of the three side scores, each side averaged first so "
+                "none is weighted by how many columns it has."
             ),
         )
-    rank_col = "score" if rank_by == "All-round" else rank_by
+        picked = [x for x in sides if x in (picked or [])]
+        if len(picked) == 1:
+            rank_by, rank_col = picked[0], picked[0]
+        elif 1 < len(picked) < len(sides):
+            rank_by, rank_col = " + ".join(picked), "picked_mean"
+            complete = complete.with_columns(
+                pl.mean_horizontal(*picked).alias("picked_mean")
+            )
     complete = complete.sort(rank_col, descending=True, nulls_last=True)
 
     if rank and not complete.is_empty():
@@ -459,11 +467,13 @@ def _profile_ranking(
         width="stretch",
     )
     named = [x.lower() for x in sides]
-    basis = (
-        f"the mean of {', '.join(named[:-1])} and {named[-1]}"
-        if rank_by == "All-round"
-        else f"{rank_by.lower()} alone"
-    )
+    if rank_by == "All-round":
+        basis = f"the mean of {', '.join(named[:-1])} and {named[-1]}"
+    elif " + " in rank_by:
+        a, b = rank_by.lower().split(" + ")
+        basis = f"the mean of {a} and {b}"
+    else:
+        basis = f"{rank_by.lower()} alone"
     st.caption(
         f"Top {board_n} of {complete.height} {noun}s on {basis}. The number is "
         f"what the order uses; the spread of the dots shows how lopsided a "
