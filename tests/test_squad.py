@@ -341,3 +341,45 @@ def test_lopsided_squad_is_valid_and_fields_an_eleven():
     c = counts(xi["starters"])
     assert c["GKP"] == 1 and c["DEF"] == 3 and c["MID"] == 5 and c["FWD"] == 2
     assert xi["formation"] == "3-5-2"
+
+
+# --- user's own lineup -----------------------------------------------------------
+
+def test_fixed_xi_matches_best_xi_when_given_its_eleven():
+    sq = standard_squad(def_xp=(6, 5, 4, 3, 2), mid_xp=(5, 4, 3, 2, 1), fwd_xp=(4, 3, 2))
+    best = squad.best_xi(sq)
+    mine = squad.fixed_xi(sq, best["starters"]["fpl_id"].to_list(), best["captain"])
+    assert mine["xp"] == pytest.approx(best["xp"])
+    assert mine["formation"] == best["formation"]
+    assert mine["captain"] == best["captain"]
+
+
+def test_fixed_xi_scores_own_eleven_and_captain():
+    sq = standard_squad()  # GK 1,2; DEF 10-14 (5); MID 15-19 (4); FWD 20-22 (3); all price 5 -> x2
+    starters = [2, 10, 11, 12, 13, 15, 16, 17, 20, 21, 22]  # backup keeper, 4-3-3
+    xi = squad.fixed_xi(sq, starters, captain=20)
+    assert xi["formation"] == "4-3-3"
+    assert xi["captain"] == 20 and xi["captain_multiplier"] == 2.0
+    assert xi["xp"] == pytest.approx(2 + 4 * 5 + 3 * 4 + 3 * 3 + 3)
+    assert xi["bench"]["fpl_id"][0] == 1          # unused keeper first
+    auto = squad.fixed_xi(sq, starters)           # no captain: most extra points
+    assert auto["captain"] in (10, 11, 12, 13)
+
+
+def test_lineup_problems():
+    sq = standard_squad()
+    assert squad.lineup_problems(sq, [1, 10, 11, 12, 13, 15, 16, 17, 20, 21, 22], "4-3-3") == []
+    probs = squad.lineup_problems(sq, [1, 2, 10, 11, 15, 16, 17, 18, 20, 21, 22], "4-3-3")
+    assert any(p.startswith("GKP") for p in probs) and any(p.startswith("DEF") for p in probs)
+    with pytest.raises(ValueError):
+        squad.fixed_xi(sq, [1, 10, 11])
+    assert "4-4-2" in squad.formations() and "2-5-3" not in squad.formations()
+
+
+def test_save_and_load_lineup(tmp_path, monkeypatch):
+    monkeypatch.setattr(store, "DATA_DIR", tmp_path)
+    assert squad.load_lineup() == {"starters": [], "captain": None}
+    squad.save_lineup([3, 1, 3, 2], 1)
+    assert squad.load_lineup() == {"starters": [3, 1, 2], "captain": 1}
+    squad.clear_lineup()
+    assert squad.load_lineup()["starters"] == []

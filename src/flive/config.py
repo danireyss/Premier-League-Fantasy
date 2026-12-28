@@ -184,6 +184,26 @@ TEAM_NEWS_BENCH_MINUTES = 20.0
 MINUTES_HALF_LIFE = 2.0
 MINUTES_RECENCY_WEIGHT = 1.0
 
+# P(he gets a rating at all) by P(start). The rating model's start/cameo
+# mixture assumes a fit player always gets on, and xP used to weight rating
+# points by fitness alone (p_play, ~1.0 for most players). In fact a player
+# predicted to start 85% of the time got a rating only 83% of the time, and a
+# 50% starter only 72%: unused subs and late drops score 0. Knots are
+# (mean p_start, share rated) per p_start bin, made non-decreasing; xP's rating
+# points are multiplied by interp(p_start) x p_play. Set to None to switch off.
+# [DATA] 2026-12-20, model output GW6-15 (every player with xP > 0.5 whose
+# club played, a no-show scored 0):
+#   fitted on GW6-10, scored on GW11-15 (1,741 rows)
+#                       bias     MAE    rank corr   top-60/GW pred vs actual
+#   before (p_play)    +0.53    2.85     0.248          5.76 vs 5.13
+#   after (these)      -0.21    2.70     0.268          5.26 vs 5.14
+# The knots below are refitted on GW6-15. The rating backtest is unchanged,
+# because it scores only players who did play.
+RATED_GIVEN_START = (
+    (0.026, 0.149, 0.254, 0.35, 0.449, 0.548, 0.651, 0.751, 0.85, 0.925, 0.964),
+    (0.717, 0.717, 0.717, 0.717, 0.717, 0.717, 0.724, 0.787, 0.828, 0.901, 0.96),
+)
+
 # FPL's availability flags. 'a' is fit; the rest are degrees of doubt, and
 # chance_of_playing_next_round overrides these whenever FPL publishes one.
 STATUS_AVAILABILITY = {

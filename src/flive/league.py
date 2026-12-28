@@ -74,6 +74,7 @@ import math
 import numpy as np
 import polars as pl
 
+from . import config as _config
 from . import project, store
 from .config import (
     TEAM_NEWS,
@@ -475,9 +476,19 @@ def finish(df: pl.DataFrame) -> pl.DataFrame:
     # [DOC] Ten minutes are needed for a rating at all, so a player who is not
     # expected to reach them has no rating to convert.
     rated = pl.col("xmins") >= MIN_RATED_MINUTES
+    # Fit is not the same as on the pitch: an unused sub scores 0. Weight the
+    # rating points by P(rated | p_start) as well as fitness, when the frame
+    # carries p_start (the reference models don't).
+    p_on = pl.col("p_play")
+    knots = getattr(_config, "RATED_GIVEN_START", None)
+    if knots is not None and "p_start" in df.columns:
+        xs, ys = (np.asarray(k, dtype=float) for k in knots)
+        p_on = p_on * pl.col("p_start").fill_null(0.0).map_batches(
+            lambda s: pl.Series(np.interp(s.to_numpy(), xs, ys)), return_dtype=pl.Float64
+        )
     return df.with_columns(
         pl.when(rated)
-        .then(pl.col("p_play") * pl.col("pts_rating_raw"))
+        .then(p_on * pl.col("pts_rating_raw"))
         .otherwise(0.0)
         .alias("pts_rating"),
         (

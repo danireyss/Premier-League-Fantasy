@@ -118,6 +118,39 @@ def load_bank() -> float:
         return 0.0
 
 
+def lineup_path() -> Path:
+    return squad_path().with_name("lineup.json")
+
+
+def save_lineup(starters: list[int], captain: int | None) -> None:
+    """Remember the user's own eleven and captain for the saved squad."""
+    import json
+
+    path = lineup_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({
+        "starters": [int(i) for i in dict.fromkeys(starters)],
+        "captain": None if captain is None else int(captain),
+        "saved_at": store.now().isoformat(),
+    }))
+
+
+def load_lineup() -> dict:
+    """{'starters': [...], 'captain': id | None}, or empty values if none saved."""
+    import json
+
+    try:
+        d = json.loads(lineup_path().read_text())
+        return {"starters": [int(i) for i in d.get("starters", [])],
+                "captain": None if d.get("captain") is None else int(d["captain"])}
+    except Exception:
+        return {"starters": [], "captain": None}
+
+
+def clear_lineup() -> None:
+    lineup_path().unlink(missing_ok=True)
+
+
 def load_squad() -> list[int]:
     """The saved squad's fpl_ids in slot order, or [] if none has been saved."""
     path = squad_path()
@@ -583,6 +616,84 @@ def best_xi(proj: pl.DataFrame, captain_multiplier: float | None = None) -> dict
         "captain_notes": notes(cap_row),
         "vice_notes": notes(vice_row),
         "xp": float(total),
+    }
+
+
+def formations() -> list[str]:
+    """Every legal formation as 'DEF-MID-FWD', most defensive first."""
+    return [f"{s['DEF']}-{s['MID']}-{s['FWD']}" for s in _formations()]
+
+
+def lineup_problems(proj: pl.DataFrame, starters: list[int],
+                    formation: str | None = None) -> list[str]:
+    """Why these starters aren't a legal eleven (in `formation`, if given); [] if they are."""
+    ids = list(dict.fromkeys(int(i) for i in starters))
+    known = set(proj["fpl_id"].cast(pl.Int64).to_list())
+    out = [f"{len([i for i in ids if i not in known])} pick(s) not in the squad"] \
+        if any(i not in known for i in ids) else []
+    pos = dict(zip(proj["fpl_id"].cast(pl.Int64).to_list(), proj["position"].to_list()))
+    have = {p: sum(1 for i in ids if pos.get(i) == p) for p in POSITIONS}
+    if formation:
+        d, m, f = (int(x) for x in formation.split("-"))
+        want = {"GKP": 1, "DEF": d, "MID": m, "FWD": f}
+        out += [f"{p}: pick {want[p]} (have {have[p]})" for p in POSITIONS if have[p] != want[p]]
+    else:
+        if len(ids) != XI_SIZE:
+            out.append(f"pick {XI_SIZE} starters (have {len(ids)})")
+        out += [f"{p}: {lo}–{hi} allowed (have {have[p]})"
+                for p, (lo, hi) in XI_LIMITS.items() if not lo <= have[p] <= hi]
+    return out
+
+
+def fixed_xi(proj: pl.DataFrame, starters: list[int], captain: int | None = None) -> dict:
+    """Score the user's own eleven: same dict as `best_xi`, but the starters
+    (and, if given, the captain) are the user's, not the search's.
+
+    With no captain (or one not among the starters) the armband goes to the
+    starter with the most extra points, as best_xi would pick within this
+    eleven. Raises ValueError if the eleven isn't legal.
+    """
+    problems = lineup_problems(proj, starters)
+    if problems:
+        raise ValueError("; ".join(problems))
+    ids = [int(i) for i in dict.fromkeys(starters)]
+    ranked = (
+        proj.with_columns(pl.col("xp").fill_null(0.0))
+        .with_columns((captain_multiplier_expr("price") if "price" in proj.columns
+                       else pl.lit(_captain_multiplier(None))).cast(pl.Float64).alias("multiplier"))
+        .with_columns(((pl.col("multiplier") - 1.0) * pl.col("xp")).alias("captain_extra"))
+        .sort(["xp", "fpl_id"], descending=[True, False])
+    )
+    pos_order = pl.col("position").replace_strict(
+        {p: i for i, p in enumerate(POSITIONS)}, default=len(POSITIONS))
+    starters_df = ranked.filter(pl.col("fpl_id").is_in(ids)).sort(
+        [pos_order, pl.col("xp")], descending=[False, True])
+    rest = ranked.filter(~pl.col("fpl_id").is_in(ids))
+    bench = pl.concat([rest.filter(pl.col("position") == "GKP"),
+                       rest.filter(pl.col("position") != "GKP")])
+    by_extra = starters_df.sort(["captain_extra", "xp", "fpl_id"], descending=[True, True, False])
+    cap = int(captain) if captain is not None and int(captain) in ids else int(by_extra["fpl_id"][0])
+    others = by_extra.filter(pl.col("fpl_id") != cap)
+    vice = int(others["fpl_id"][0]) if others.height else None
+
+    def row(fid):
+        return starters_df.filter(pl.col("fpl_id") == fid).row(0, named=True) if fid is not None else None
+
+    cap_row, vice_row = row(cap), row(vice)
+    counts = {p: starters_df.filter(pl.col("position") == p).height for p in POSITIONS}
+    bonus = float(cap_row["captain_extra"])
+    return {
+        "starters": starters_df,
+        "bench": bench,
+        "formation": f"{counts['DEF']}-{counts['MID']}-{counts['FWD']}",
+        "captain": cap,
+        "vice_captain": vice,
+        "captain_multiplier": cap_row["multiplier"],
+        "vice_multiplier": vice_row["multiplier"] if vice_row else None,
+        "captain_bonus": bonus,
+        "captain_notes": captain_notes(cap_row.get("price"), cap_row.get("value_trend")),
+        "vice_notes": captain_notes(vice_row.get("price"), vice_row.get("value_trend")) if vice_row else [],
+        "xp": float(starters_df["xp"].sum()) + bonus,
     }
 
 

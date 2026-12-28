@@ -15,6 +15,8 @@ from ui.common import _gameweeks, _league_projections, _players, _theme, eur
 
 BANK_KEY = "my_team_bank"   # read by the home page too
 SAVED_FLAG = "_my_team_saved"
+XI_MODE_KEY = "mt_xi_mode"
+MODEL_BEST, MY_LINEUP = "Model's best", "My lineup"
 
 CAPTAIN_HELP = (
     "Captain's points are multiplied by his Mister value: under €5M ×3, "
@@ -160,11 +162,78 @@ def _search_alias(web_name: str, full_name: str | None) -> str:
     return "" if not alias or alias.lower() == web_name.lower() else alias
 
 
+def _lineup_editor(proj: pl.DataFrame, current: dict | None, best: dict) -> None:
+    """Formation, starters per position and captain for the saved squad."""
+    start_from = current or best
+    cur_ids = start_from["starters"]["fpl_id"].to_list()
+    cur_cap = start_from["captain"]
+    rows = proj.sort("xp", descending=True).select(
+        "fpl_id", "web_name", "position", "xp", "p_start", "price").to_dicts()
+    info = {r["fpl_id"]: r for r in rows}
+
+    def short(i: int) -> str:
+        r = info[i]
+        return f"{r['web_name']} · {r['xp'] or 0:.1f}"
+
+    def long(i: int | None) -> str:
+        if i is None:
+            return "Auto (most extra points)"
+        r = info[i]
+        mult = squad.captain_multiplier(r["price"])
+        start = f" · {r['p_start']:.0%} to start" if r["p_start"] is not None else ""
+        return f"{r['web_name']} · ×{mult:g} · {r['xp'] or 0:.1f} xP{start} · +{(mult - 1) * (r['xp'] or 0):.1f} as captain"
+
+    with st.container(border=True):
+        st.markdown("**Set my lineup**")
+        forms = squad.formations()
+        f0 = start_from["formation"]
+        formation = st.selectbox("Formation", forms, index=forms.index(f0) if f0 in forms else 0,
+                                 key="mt_formation")
+        d, m, f = (int(x) for x in formation.split("-"))
+        want = {"GKP": 1, "DEF": d, "MID": m, "FWD": f}
+        picks: list[int] = []
+        cols = st.columns(2)
+        for k, pos in enumerate(squad.POSITIONS):
+            opts = [r["fpl_id"] for r in rows if r["position"] == pos]
+            with cols[k % 2]:
+                chosen = st.multiselect(
+                    f"{pos} · pick {want[pos]}", opts, default=[i for i in cur_ids if i in opts],
+                    format_func=short, key=f"mt_xi_{pos}",
+                    help="Your squad's players at this Mister position, with their xP.")
+            picks += chosen
+        cap_opts = [None] + picks
+        cap_default = cur_cap if current is not None and cur_cap in picks else None
+        captain = st.selectbox("Captain", cap_opts, index=cap_opts.index(cap_default),
+                               format_func=long, key="mt_captain", help=CAPTAIN_HELP)
+        problems = squad.lineup_problems(proj, picks, formation)
+        if problems:
+            st.caption(":material/rule: " + " · ".join(problems))
+        else:
+            preview = squad.fixed_xi(proj, picks, captain)
+            gap = preview["xp"] - best["xp"]
+            gap_txt = "level with the model's best" if abs(gap) < 0.05 else f"{gap:+.1f} vs the model's best"
+            st.caption(f"This lineup: **{preview['xp']:.1f} xP** ({gap_txt}), "
+                       f"captain {proj.filter(pl.col('fpl_id') == preview['captain'])['web_name'][0]} "
+                       f"×{preview['captain_multiplier']:g}.")
+        b1, b2, _ = st.columns([1, 1.4, 3])
+        if b1.button("Save lineup", type="primary", icon=":material/save:",
+                     disabled=bool(problems), key="mt_save_lineup"):
+            squad.save_lineup(picks, captain)
+            st.session_state[SAVED_FLAG] = "Lineup saved."
+            st.rerun()
+        if b2.button("Copy the model's best", icon=":material/auto_awesome:", key="mt_copy_best"):
+            squad.save_lineup(best["starters"]["fpl_id"].to_list(), best["captain"])
+            for k in ("mt_formation", "mt_captain", *(f"mt_xi_{p}" for p in squad.POSITIONS)):
+                st.session_state.pop(k, None)
+            st.session_state[SAVED_FLAG] = "Lineup set to the model's best."
+            st.rerun()
+
+
 # =====================================================================================
 st.title("My Team")
 
-if st.session_state.pop(SAVED_FLAG, False):
-    st.toast("Squad saved.", icon=":material/check:")
+if (flag := st.session_state.pop(SAVED_FLAG, False)):
+    st.toast(flag if isinstance(flag, str) else "Squad saved.", icon=":material/check:")
 
 board = _players()
 if board.is_empty():
@@ -222,10 +291,31 @@ if ids and gw_key and not _league_projections(gw_key).is_empty():
     except ValueError:
         xi = None
 
+# "My lineup" (saved squad only): the user's own eleven, formation and captain,
+# scored by the model, instead of the model's best.
+best = xi
+lineup = squad.load_lineup()
+xi_default = MY_LINEUP if lineup["starters"] else MODEL_BEST
+mine = source == "Saved squad" and st.session_state.get(XI_MODE_KEY, xi_default) == MY_LINEUP
+lineup_issue = None
+if mine and proj is not None:
+    starters_saved = [i for i in lineup["starters"] if i in ids]
+    if not starters_saved:
+        lineup_issue = "No lineup saved yet. Pick one below."
+    else:
+        try:
+            xi = squad.fixed_xi(proj, starters_saved, lineup["captain"])
+        except ValueError as e:
+            lineup_issue = f"Saved lineup doesn't fit this squad any more: {e}."
+
 names = dict(zip(proj["fpl_id"].to_list(), proj["web_name"].to_list())) if proj is not None else {}
 m1, m2, m3, m4 = st.columns(4)
-m1.metric(f"Expected points {gw_txt}".strip(), f"{xi['xp']:.1f}" if xi else "—", border=True,
-          help="The best eleven's xP, including the captain's extra points.")
+own = mine and xi is not best and xi is not None and best is not None
+m1.metric(f"Expected points {gw_txt}".strip(), f"{xi['xp']:.1f}" if xi else "—",
+          (f"{gap:+.1f} vs model's best" if abs(gap := xi['xp'] - best['xp']) >= 0.05
+           else "level with model's best") if own else None,
+          delta_color="normal" if own and abs(xi['xp'] - best['xp']) >= 0.05 else "off", border=True,
+          help="The eleven's xP, including the captain's extra points.")
 cap_mult = xi.get("captain_multiplier") if xi else None
 m2.metric("Captain", names.get(xi["captain"], "—") if xi else "—",
           f"×{cap_mult:g} · +{xi['captain_bonus']:.1f} xP" if cap_mult else None,
@@ -254,13 +344,47 @@ with t_xi:
     elif xi is None:
         st.warning("This squad can't field a legal eleven yet — fill the missing positions.")
     else:
+        if source == "Saved squad":
+            st.segmented_control(
+                "Eleven", [MODEL_BEST, MY_LINEUP], default=xi_default, key=XI_MODE_KEY,
+                help="Model's best: the eleven and captain with the most xP. "
+                     "My lineup: your own formation, starters and captain, scored by the model.",
+            )
+        if mine:
+            _lineup_editor(proj, xi if xi is not best else None, best)
+            if lineup_issue:
+                st.info(lineup_issue + " Showing the model's best until then.",
+                        icon=":material/info:")
         _pitch(xi, _fixture_map(ids, gw_key))
         vice = xi["vice_captain"]
         st.caption(
-            f"Best eleven for {gw_txt} by expected points (xP). **C** is the captain, "
-            f"**V** the vice ({names.get(vice, '—')}, takes the armband if the captain doesn't "
-            "play). ⚠ marks a player under 70% to start. Bench is in order."
+            (f"Your eleven for {gw_txt}, scored by the model. " if own
+             else f"Best eleven for {gw_txt} by expected points (xP). ")
+            + f"**C** is the captain, **V** the vice ({names.get(vice, '—')}, takes the armband "
+            "if the captain doesn't play). ⚠ marks a player under 70% to start. Bench is in order."
+            + ("" if source == "Saved squad" else
+               " Pick **Saved squad** at the top to set your own formation, starters and captain.")
         )
+        if own:
+            dropped = [n for i, n in names.items()
+                       if i in best["starters"]["fpl_id"].to_list()
+                       and i not in xi["starters"]["fpl_id"].to_list()]
+            added = [n for i, n in names.items()
+                     if i in xi["starters"]["fpl_id"].to_list()
+                     and i not in best["starters"]["fpl_id"].to_list()]
+            diff = []
+            if added:
+                diff.append(f"you start {', '.join(added)} instead of {', '.join(dropped)}")
+            if xi["captain"] != best["captain"]:
+                diff.append(f"you captain {names.get(xi['captain'])} instead of "
+                            f"{names.get(best['captain'])}")
+            if xi["formation"] != best["formation"]:
+                diff.append(f"{xi['formation']} instead of {best['formation']}")
+            st.caption(
+                f"**Model's best:** {best['formation']}, captain {names.get(best['captain'], '—')}, "
+                f"{best['xp']:.1f} xP"
+                + (f" — differences: {'; '.join(diff)}." if diff else " — same as yours.")
+            )
         with st.expander("Squad table"):
             st.dataframe(
                 proj.sort("xp", descending=True).select(
